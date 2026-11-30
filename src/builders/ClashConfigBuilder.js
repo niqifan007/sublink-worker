@@ -8,6 +8,16 @@ import { emitClashRules, sanitizeClashProxyGroups } from './helpers/clashConfigU
 import { normalizeGroupName, findGroupIndexByName } from './helpers/groupNameUtils.js';
 import { InvalidConfigError } from '../services/errors.js';
 
+const MESL_SUBSCRIPTION_USER_AGENT = 'Clash.Meta/1.18.0';
+const MESL_SUBSCRIPTION_URL = /^https:\/\/em\.mesl\.cloud\/ems\/get(?:[?#]|$)/i;
+const HOST_ALIAS_PATTERN = /^(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*$/i;
+
+function prependDnsPolicy(policy, domains, nameservers) {
+    const entries = Object.fromEntries(domains.map(domain => [domain, nameservers]));
+    // Exact entries must both precede broad policies and win on duplicate keys.
+    return Object.assign({}, entries, policy, entries);
+}
+
 /**
  * Check if the client supports MRS (Meta Rule Set) format
  * MRS is a binary format supported by Clash Meta/mihomo
@@ -58,7 +68,9 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             baseConfig = CLASH_CONFIG;
         }
         super(inputString, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect, sortByCountry);
-        if (useDefaultConfig && enableMeslDns) {
+        this.enableMeslDns = useDefaultConfig && enableMeslDns;
+        this.meslHosts = new Map();
+        if (this.enableMeslDns) {
             this.config.dns['proxy-server-nameserver'] = [...MESL_DOH_SERVERS];
         }
         this.selectedRules = selectedRules;
@@ -69,6 +81,63 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         this.enableClashUI = enableClashUI;
         this.externalController = externalController;
         this.externalUiDownloadUrl = externalUiDownloadUrl;
+    }
+
+    isMeslSubscription(url) {
+        return this.enableMeslDns && MESL_SUBSCRIPTION_URL.test(url);
+    }
+
+    async fetchRemoteSubscription(url) {
+        if (!this.isMeslSubscription(url)) return super.fetchRemoteSubscription(url);
+
+        // MESL includes its account-specific host aliases in the Clash Meta profile.
+        const subscription = await super.fetchRemoteSubscription(url, MESL_SUBSCRIPTION_USER_AGENT);
+        const parsed = subscription?.parsed;
+        if (parsed?.type !== 'yamlConfig' || !parsed.config) return subscription;
+
+        const { dns, hosts, ...config } = parsed.config;
+        const servers = new Set(parsed.proxies.map(proxy => proxy.server));
+        for (const [server, alias] of Object.entries(hosts ?? {})) {
+            if (servers.has(server) && typeof alias === 'string' && HOST_ALIAS_PATTERN.test(alias)) {
+                this.meslHosts.set(server, alias);
+            }
+        }
+
+        // Ordinary domains keep the configured resolver when MESL nodes are inlined.
+        return { ...subscription, parsed: { ...parsed, config } };
+    }
+
+    applyMeslDns() {
+        if (!this.meslHosts.size) return;
+
+        const dns = this.config.dns ??= deepCopy(CLASH_CONFIG.dns);
+        dns.enable = true;
+        dns['use-hosts'] = true;
+        dns.listen ||= '127.0.0.1:7874';
+        const listener = dns.listen.replace(/^(?:0\.0\.0\.0)?:/, '127.0.0.1:').replace(/^\[::\]:/, '[::1]:');
+        const nodeServers = [...this.meslHosts.keys()];
+        const aliases = [...new Set(this.meslHosts.values())];
+
+        this.config.hosts = { ...this.config.hosts, ...Object.fromEntries(this.meslHosts) };
+
+        const nodeDns = dns['proxy-server-nameserver'];
+        const usesMeslFallback = nodeDns?.length === MESL_DOH_SERVERS.length &&
+            MESL_DOH_SERVERS.every((server, index) => nodeDns[index] === server);
+        if (!nodeDns?.length || usesMeslFallback) {
+            dns['proxy-server-nameserver'] = [...CLASH_CONFIG.dns['proxy-server-nameserver']];
+        }
+
+        // Only the local DNS listener applies hosts aliases to node lookups.
+        dns['proxy-server-nameserver-policy'] = prependDnsPolicy(dns['proxy-server-nameserver-policy'], nodeServers, `udp://${listener}`);
+        const upstreams = MESL_DOH_SERVERS.map(server => `${server}#DIRECT`);
+        dns['nameserver-policy'] = prependDnsPolicy(dns['nameserver-policy'], aliases, upstreams);
+
+        const filterMode = dns['fake-ip-filter-mode'];
+        if (filterMode !== 'whitelist') {
+            const realIpDomains = [...nodeServers, ...aliases];
+            const filters = filterMode === 'rule' ? realIpDomains.map(domain => `DOMAIN,${domain},real-ip`) : realIpDomains;
+            dns['fake-ip-filter'] = [...new Set([...filters, ...(dns['fake-ip-filter'] ?? [])])];
+        }
     }
 
     /**
@@ -91,6 +160,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             providers[name] = {
                 type: 'http',
                 url: url,
+                ...(this.isMeslSubscription(url) ? { header: { 'User-Agent': [MESL_SUBSCRIPTION_USER_AGENT] } } : {}),
                 path: `./proxy_providers/${name}.yaml`,
                 interval: 3600,
                 'health-check': {
@@ -685,6 +755,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
     }
 
     formatConfig() {
+        this.applyMeslDns();
         const rules = this.generateRules();
         const useMrs = supportsMrsFormat(this.userAgent);
         const { site_rule_providers, ip_rule_providers } = generateClashRuleSets(this.selectedRules, this.customRules, useMrs);

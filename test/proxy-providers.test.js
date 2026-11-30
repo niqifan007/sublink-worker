@@ -80,6 +80,45 @@ describe('Auto Proxy Providers Detection', () => {
             expect(nodeSelect.use).toContain(providerName);
         });
 
+        it.each([false, true])('keeps MESL host aliases with sortByCountry=%s', async (sortByCountry) => {
+            const url = 'https://em.mesl.cloud/ems/get?token=example&flag=tags,anytls';
+            const content = yaml.dump({
+                ...yaml.load(mockClashYaml),
+                hosts: { 'hk.example.com': 'hk-entry.dirvt.com', 'unused.example.com': 'unused-entry.dirvt.com' },
+                dns: {
+                    listen: '0.0.0.0:7874',
+                    nameserver: ['https://zone.rlose.com:39933/api-query'],
+                    'proxy-server-nameserver': ['udp://127.0.0.1:7874']
+                }
+            });
+            fetchSubscriptionWithFormat.mockResolvedValue({ content, format: 'clash', url });
+
+            const builder = new ClashConfigBuilder(url, [], [], null, 'zh-CN', 'OpenClash', false, false,
+                undefined, undefined, true, true, sortByCountry);
+            const config = yaml.load(await builder.build());
+
+            expect(fetchSubscriptionWithFormat).toHaveBeenCalledWith(url, 'Clash.Meta/1.18.0');
+            if (sortByCountry) {
+                expect(config.proxies.map(proxy => proxy.server)).toContain('hk.example.com');
+            } else {
+                expect(Object.values(config['proxy-providers'])).toEqual([
+                    expect.objectContaining({ url, header: { 'User-Agent': ['Clash.Meta/1.18.0'] } })
+                ]);
+            }
+            expect(config.hosts).toEqual({ 'hk.example.com': 'hk-entry.dirvt.com' });
+            expect(config.dns.listen).toBe('127.0.0.1:7874');
+            expect(config.dns['use-hosts']).toBe(true);
+            expect(config.dns.nameserver).toEqual(CLASH_CONFIG.dns.nameserver);
+            expect(config.dns['proxy-server-nameserver']).toEqual(CLASH_CONFIG.dns['proxy-server-nameserver']);
+            expect(config.dns['proxy-server-nameserver-policy']).toEqual({ 'hk.example.com': 'udp://127.0.0.1:7874' });
+            expect(Object.keys(config.dns['nameserver-policy'])[0]).toBe('hk-entry.dirvt.com');
+            expect(config.dns['nameserver-policy']['hk-entry.dirvt.com']).toEqual([
+                'https://zone.rlose.com:39933/api-query#DIRECT',
+                'https://radar.rlose.com/api-query#DIRECT'
+            ]);
+            expect(config.dns['fake-ip-filter']).toEqual(['hk.example.com', 'hk-entry.dirvt.com', '+.lan', '+.local']);
+        });
+
         it('should parse and convert Sing-Box URL (incompatible format)', async () => {
             // Mock fetchSubscriptionWithFormat to return Sing-Box format
             fetchSubscriptionWithFormat.mockResolvedValue({

@@ -1,4 +1,6 @@
 import { ProxyParser } from '../parsers/index.js';
+import { fetchSubscriptionWithFormat } from '../parsers/subscription/httpSubscriptionFetcher.js';
+import { parseSubscriptionContent } from '../parsers/subscription/subscriptionContentParser.js';
 import { createStableProviderName, deepCopy, tryDecodeSubscriptionLines, decodeBase64, sortProxiesByCountry } from '../utils.js';
 import { createTranslator } from '../i18n/index.js';
 import { generateRules, getOutbounds, PREDEFINED_RULE_SETS } from '../config/index.js';
@@ -42,9 +44,6 @@ export class BaseConfigBuilder {
     async parseCustomItems() {
         const input = this.inputString || '';
         const parsedItems = [];
-
-        // Import the content parser for direct input parsing
-        const { parseSubscriptionContent } = await import('../parsers/subscription/subscriptionContentParser.js');
 
         // Try to parse the entire input as a config format (Sing-Box JSON or Clash YAML)
         const directResult = parseSubscriptionContent(input);
@@ -101,12 +100,10 @@ export class BaseConfigBuilder {
 
                 // Check if it's an HTTP(S) URL - may use as provider if format matches
                 if (trimmedUrl.startsWith('http://') || trimmedUrl.startsWith('https://')) {
-                    const { fetchSubscriptionWithFormat } = await import('../parsers/subscription/httpSubscriptionFetcher.js');
-
                     try {
-                        const fetchResult = await fetchSubscriptionWithFormat(trimmedUrl, this.userAgent);
+                        const fetchResult = await this.fetchRemoteSubscription(trimmedUrl);
                         if (fetchResult) {
-                            const { content, format, url: originalUrl, subscriptionUserinfo } = fetchResult;
+                            const { parsed: result, format, url: originalUrl, subscriptionUserinfo } = fetchResult;
 
                             if (subscriptionUserinfo && !this.subscriptionUserinfo) {
                                 this.subscriptionUserinfo = subscriptionUserinfo;
@@ -118,12 +115,10 @@ export class BaseConfigBuilder {
                                 this.providerUrls.push(originalUrl);
                                 // Content is already fetched; keep node names so country
                                 // groups can be built over provider members later.
-                                await this.collectProviderNodeNames(content);
-                                continue;  // Skip parsing, will be used as provider
+                                this.collectProviderNodeNames(result);
+                                continue;
                             }
 
-                            // Otherwise parse the content as usual
-                            const result = parseSubscriptionContent(content);
                             if (result && typeof result === 'object' && (result.type === 'yamlConfig' || result.type === 'singboxConfig' || result.type === 'surgeConfig')) {
                                 if (result.config) {
                                     this.applyConfigOverrides(result.config);
@@ -193,6 +188,13 @@ export class BaseConfigBuilder {
         return parsedItems;
     }
 
+    async fetchRemoteSubscription(url, userAgent = this.userAgent) {
+        const subscription = await fetchSubscriptionWithFormat(url, userAgent);
+        if (!subscription) return null;
+
+        return { ...subscription, parsed: parseSubscriptionContent(subscription.content) };
+    }
+
     /**
      * Check if subscription format is compatible for use as a provider
      * Override in child classes to enable provider support
@@ -208,18 +210,13 @@ export class BaseConfigBuilder {
      * Names are only used to enumerate countries for group filters; the nodes
      * themselves stay remote. Best-effort: provider mode must not fail here.
      */
-    async collectProviderNodeNames(content) {
-        try {
-            const { parseSubscriptionContent } = await import('../parsers/subscription/subscriptionContentParser.js');
-            const result = parseSubscriptionContent(content);
-            const proxies = Array.isArray(result?.proxies) ? result.proxies : [];
-            proxies.forEach(proxy => {
-                const name = proxy?.tag ?? proxy?.name;
-                if (typeof name === 'string' && name.trim()) {
-                    this.providerNodeNames.push(name.trim());
-                }
-            });
-        } catch (_) { }
+    collectProviderNodeNames(result) {
+        for (const proxy of result?.proxies ?? []) {
+            const name = proxy?.tag ?? proxy?.name;
+            if (typeof name === 'string' && name.trim()) {
+                this.providerNodeNames.push(name.trim());
+            }
+        }
     }
 
     getAutoProviderDescriptors(reservedNames = []) {
